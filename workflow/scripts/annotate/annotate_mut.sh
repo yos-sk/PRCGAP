@@ -39,6 +39,11 @@
 #   $20 GNOMAD_VCF
 #   $21 GRCH38_LIFT   coordconv output (SNV) or transanno VCF (INDEL)
 #   $22 CHM13_LIFT    coordconv output (SNV) or transanno VCF (INDEL)
+#   $23 TOMMO_VCF     ToMMo allele-frequency VCF (bgzip + tabix, one ALT per record)
+#   $24 GRCH38_FASTA  SNV context on GRCh38 (needs $26 too)
+#   $25 CHM13_FASTA   SNV context on CHM13 (needs $27 too)
+#   $26 GRCH38_CHAIN  assembly -> GRCh38 chain (strand of the lifted SNV)
+#   $27 CHM13_CHAIN   assembly -> CHM13 chain
 
 set -xv
 set -o errexit
@@ -68,6 +73,11 @@ MISASSEMBLY_HAP2_BED=${19:-}
 GNOMAD_VCF=${20:-}
 GRCH38_LIFT=${21:-}
 CHM13_LIFT=${22:-}
+TOMMO_VCF=${23:-}
+GRCH38_FASTA=${24:-}
+CHM13_FASTA=${25:-}
+GRCH38_CHAIN=${26:-}
+CHM13_CHAIN=${27:-}
 
 mkdir -p "${OUTPUT_DIR}" "${WORK_DIR}"
 
@@ -201,14 +211,38 @@ if [ -n "${CHM13_LIFT}" ]; then
     CUR="${NEXT}"
 fi
 
-# 9. gnomAD (final step in reference snv/indel scripts). Skipped if no
-#    gnomAD VCF configured or if no GRCh38 chain was configured (the
-#    annotation looks up GRCh38_pos which won't exist without liftover).
-if [ -n "${GNOMAD_VCF}" ] && [ -n "${GRCH38_LIFT}" ]; then
-    NEXT="${OUTPUT_DIR}/${PREFIX}.annotated.txt"
-    ${ADD} gnomad -i "${CUR}" -o "${NEXT}" -k "${GNOMAD_VCF}"
-else
-    cp "${CUR}" "${OUTPUT_DIR}/${PREFIX}.annotated.txt"
+# 9. Population allele frequency: gnomAD, then ToMMo. Each appends
+#    <label>, <label>_AF, <label>_AC. Skipped (placeholder columns) when the VCF
+#    is not configured or no GRCh38 chain was configured (the lookup uses
+#    GRCh38_pos, which does not exist without liftover).
+for POP in gnomad:gnomAD:"${GNOMAD_VCF}" tommo:ToMMo:"${TOMMO_VCF}"; do
+    SUB=${POP%%:*}; REST=${POP#*:}; LABEL=${REST%%:*}; VCF=${REST#*:}
+    NEXT="${WORK_DIR}/${PREFIX}.${SUB}.txt"
+    if [ -n "${VCF}" ] && [ -n "${GRCH38_LIFT}" ]; then
+        ${ADD} "${SUB}" -i "${CUR}" -o "${NEXT}" -k "${VCF}"
+    else
+        append_empty_cols "${CUR}" "${NEXT}" "${LABEL}" "${LABEL}_AF" "${LABEL}_AC"
+    fi
+    CUR="${NEXT}"
+done
+
+# 10. SNV context (SNV only): flanking bases on the assembly, and the strand,
+#     alleles and flanking bases on GRCh38 / CHM13. The assembly FASTAs are
+#     indexed into the workspace, since the input directory may not be
+#     writable. A reference is evaluated only when both its FASTA and its chain
+#     are configured; its columns are `-` otherwise.
+if [ "${MODE}" = "snv" ]; then
+    NEXT="${WORK_DIR}/${PREFIX}.context.txt"
+    samtools faidx --fai-idx "${WORK_DIR}/hap1.fa.fai" "${HAP1_FA}"
+    samtools faidx --fai-idx "${WORK_DIR}/hap2.fa.fai" "${HAP2_FA}"
+    python3 "${SCRIPT_DIR}/add_snv_context.py" -i "${CUR}" -o "${NEXT}" \
+        --hap1 "${HAP1_FA}" --hap1-fai "${WORK_DIR}/hap1.fa.fai" \
+        --hap2 "${HAP2_FA}" --hap2-fai "${WORK_DIR}/hap2.fa.fai" \
+        --grch38-fasta "${GRCH38_FASTA}" --grch38-chain "${GRCH38_CHAIN}" \
+        --chm13-fasta "${CHM13_FASTA}" --chm13-chain "${CHM13_CHAIN}"
+    CUR="${NEXT}"
 fi
+
+cp "${CUR}" "${OUTPUT_DIR}/${PREFIX}.annotated.txt"
 
 echo "[annotate_mut] done: ${SAMPLE}/${TOOL}/${MODE}"

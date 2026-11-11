@@ -436,6 +436,7 @@ def create_config(args):
         "mane_summary": _abs(args.mane_summary) or "",
         "gnomad_bed": _abs(args.gnomad_bed) or "",
         "gnomad_vcf": _abs(args.gnomad_vcf) or "",
+        "tommo_vcf": _abs(args.tommo_vcf) or "",
         "grch38_fasta": _abs(args.grch38_fasta) or "",
         # ---- in-workflow annotation (opt-in per step) ----
         "run_dna_brnn": args.run_dna_brnn,
@@ -929,7 +930,14 @@ Examples:
     ann_group.add_argument("--gnomad-bed", default="",
                            help="gnomAD SV BED.gz (requires --chain-to-grch38)")
     ann_group.add_argument("--gnomad-vcf", default="",
-                           help="gnomAD SNV/INDEL VCF.gz tabix-indexed (requires --chain-to-grch38)")
+                           help="gnomAD SNV/INDEL VCF.gz tabix-indexed, one ALT per record "
+                                "(bcftools norm -m -any). Adds the gnomAD match and its "
+                                "AF/AC (requires --chain-to-grch38 or --run-chain-files)")
+    ann_group.add_argument("--tommo-vcf", default="",
+                           help="ToMMo SNV/INDEL allele-frequency VCF.gz tabix-indexed, one "
+                                "ALT per record (bcftools norm -m -any). Adds the ToMMo "
+                                "match and its AF/AC (requires --chain-to-grch38 or "
+                                "--run-chain-files)")
     ann_group.add_argument("--grch38-fasta", default="",
                            help="GRCh38 reference FASTA. transanno --query for INDEL "
                                 "liftover, and the source for the liftoff gene "

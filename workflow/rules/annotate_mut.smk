@@ -20,7 +20,8 @@
 #                                                       │      misa → cen → segdup →
 #                                                       │      other →
 #                                                       │      check_unassigned →
-#                                                       │      gnomad)
+#                                                       │      gnomad → tommo →
+#                                                       │      snv context)
 #
 # coordconv liftover is applied to SNV only — INDEL needs proper
 # VCF-aware liftover that transforms ref/alt alleles, which transanno
@@ -402,7 +403,7 @@ rule liftvcf_indel_chm13:
 
 # ====================================================================
 # MAIN: add_lift_coords → gene → rmsk → size → misa → cen → segdup →
-# other → gnomad
+# other → check_unassigned → gnomad → tommo → snv context (SNV only)
 # ====================================================================
 
 rule annotate_mut_main:
@@ -414,6 +415,9 @@ rule annotate_mut_main:
         grch38_lift=lambda wc: _lift_input(wc, "GRCh38"),
         chm13_lift=lambda wc: _lift_input(wc, "chm13"),
         gff=lambda wc: as_input(liftoff_gff(wc.tumor)),
+        # SNV context reads the chains directly for the strand of each lift.
+        chains=lambda wc: (as_input(chain_file(wc.tumor, "GRCh38"), chain_file(wc.tumor, "chm13"))
+                           if wc.mode == "snv" else []),
     output:
         "annotate_{mode}/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.{mode}.annotated.txt"
     message:
@@ -437,6 +441,11 @@ rule annotate_mut_main:
         gnomad=_opt_path("gnomad_vcf"),
         grch38_lift=lambda wc: _lift_param(wc, "GRCh38"),
         chm13_lift=lambda wc: _lift_param(wc, "chm13"),
+        tommo=_opt_path("tommo_vcf"),
+        grch38_fasta=_opt_path("grch38_fasta"),
+        chm13_fasta=_opt_path("chm13_fasta"),
+        grch38_chain=lambda wc: chain_file(wc.tumor, "GRCh38"),
+        chm13_chain=lambda wc: chain_file(wc.tumor, "chm13"),
     wildcard_constraints:
         mode="snv|indel",
         tool="clairs|deepsomatic",
@@ -475,5 +484,10 @@ rule annotate_mut_main:
             "{params.misa2}" \
             "{params.gnomad}" \
             "{params.grch38_lift}" \
-            "{params.chm13_lift}" &> {log}
+            "{params.chm13_lift}" \
+            "{params.tommo}" \
+            "{params.grch38_fasta}" \
+            "{params.chm13_fasta}" \
+            "{params.grch38_chain}" \
+            "{params.chm13_chain}" &> {log}
         """

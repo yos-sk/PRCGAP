@@ -291,5 +291,6 @@ cmrg_gene_tsv: ""
 mane_summary: ""                # MANE.GRCh38.vX.Y.summary.txt.gz; restricts the
                                 #  SNV/INDEL gene annotation to MANE transcripts
 gnomad_bed: ""
-gnomad_vcf: ""
+gnomad_vcf: ""                  # one ALT per record (bcftools norm -m -any); adds gnomAD, gnomAD_AF, gnomAD_AC
+tommo_vcf: ""                   # same, for ToMMo; adds ToMMo, ToMMo_AF, ToMMo_AC
 grch38_fasta: ""

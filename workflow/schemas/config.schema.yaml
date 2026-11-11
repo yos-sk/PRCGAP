@@ -509,7 +509,17 @@ properties:
     description: gnomAD SV BED.gz (optional SV annotation; requires chain_to_grch38)
   gnomad_vcf:
     type: string
-    description: gnomAD SNV/INDEL VCF.gz tabix-indexed (optional SNV/INDEL annotation; requires chain_to_grch38)
+    description: |
+      gnomAD SNV/INDEL VCF.gz, tabix-indexed and split to one ALT per record
+      (bcftools norm -m -any). Optional SNV/INDEL annotation adding the matching
+      record and its AF/AC (gnomAD, gnomAD_AF, gnomAD_AC); requires a GRCh38 chain.
+  tommo_vcf:
+    type: string
+    description: |
+      ToMMo SNV/INDEL allele-frequency VCF.gz, tabix-indexed and split to one ALT
+      per record (bcftools norm -m -any). Optional SNV/INDEL annotation adding
+      the matching record and its AF/AC (ToMMo, ToMMo_AF, ToMMo_AC); requires a
+      GRCh38 chain.
   grch38_fasta:
     type: string
     description: |

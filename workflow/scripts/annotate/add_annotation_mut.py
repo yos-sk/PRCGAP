@@ -401,12 +401,43 @@ def annotation_point_mutation_other(args) -> None:
 
             print('\t'.join(F.values()), record, sep="\t", file = hout)
 
-def annotation_gnomad(args) -> None:
+def annotation_population(args) -> None:
+    """Look each variant up in a population allele-frequency VCF (gnomAD, ToMMo)
+    at its GRCh38 position and append `<label>`, `<label>_AF`, `<label>_AC`.
+
+    `<label>` is the matching record's CHROM,POS,ID,REF,ALT; AF and AC are taken
+    from its INFO. The VCF is expected to be split to one ALT per record
+    (`bcftools norm -m -any`), so AF/AC are that allele's. `-` everywhere when
+    the site is not lifted or no record matches.
+
+    Alleles are compared in every form that can name the same event:
+      - the assembly Ref/Alt as written, and reverse-complemented (the contig
+        may align to GRCh38 in either orientation);
+      - for INDELs, the GRCh38_ref/GRCh38_alt that transanno produced, which
+        are the alleles re-anchored on GRCh38 itself -- but only when they are
+        the same kind of event (insertion stays insertion, deletion stays
+        deletion). transanno -m swaps REF/ALT where GRCh38 carries the
+        assembly's ALT allele; the swapped pair names the normal haplotype's
+        difference from GRCh38, not the somatic event, and matching it would
+        report a germline polymorphism's frequency for a reversion. SNVs are
+        never matched in that situation either (GRCh38's REF differs from the
+        assembly Ref).
+    """
     def reverse_complement(seq: str) -> str:
         complement = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C', 'N': 'N'}
         return ''.join(complement.get(base, base) for base in reversed(seq))
-    
-    def tbx_annotation_gnomad(tchr: str, tstart: int, tend: int, tref: str, talt: str, annotation_tbx) -> str:
+
+    def same_direction(a: int, b: int) -> bool:
+        return (a > 0 and b > 0) or (a < 0 and b < 0)
+
+    def info_value(info: str, key: str) -> str:
+        for item in info.split(';'):
+            k, _, v = item.partition('=')
+            if k == key:
+                return v
+        return "-"
+
+    def tbx_annotation_population(tchr: str, tstart: int, tend: int, alleles: set, annotation_tbx) -> list:
         tabix_error_flag = False
         try:
             records = annotation_tbx.fetch(tchr, tstart, tend)
@@ -417,29 +448,36 @@ def annotation_gnomad(args) -> None:
         if tabix_error_flag == False:
             for record_line in records:
                 record = record_line.split('\t')
-                if tstart == int(record[1]) - 1 and tref == record[3] and talt == record[4]:
-                    return ",".join(record[0:5])
-                if tstart == int(record[1]) - 1 and tref == reverse_complement(record[3]) and talt == reverse_complement(record[4]):
-                    return ",".join(record[0:5])
+                if tstart == int(record[1]) - 1 and (record[3], record[4]) in alleles:
+                    return [",".join(record[0:5]),
+                            info_value(record[7], "AF"),
+                            info_value(record[7], "AC")]
 
-        return "-"
-    
-    annotation_tbx = pysam.TabixFile(args.gnomad) if args.gnomad is not None else None
+        return ["-", "-", "-"]
+
+    label = args.label
+    annotation_tbx = pysam.TabixFile(args.vcf)
     with open(args.input, 'r') as hin, open(args.output, 'w') as hout:
         dreader = csv.DictReader(hin, delimiter = '\t')
         header = dreader.fieldnames
 
-        print('\t'.join(header), "gnomAD", sep="\t", file = hout)
+        print('\t'.join(header), label, label + "_AF", label + "_AC", sep="\t", file = hout)
 
         for F in dreader:
             if "-" in F["GRCh38_pos"]:
-                record = "-"
-                print('\t'.join(F.values()), record, sep="\t", file = hout)
+                record = ["-", "-", "-"]
+                print('\t'.join(F.values()), *record, sep="\t", file = hout)
                 continue
-            tchr, tstart, tend, tref, talt = F["GRCh38_contig"], int(F["GRCh38_pos"]) - 1, int(F["GRCh38_pos"]), F["Ref"], F["Alt"]
-            record = tbx_annotation_gnomad(tchr, tstart, tend, tref, talt, annotation_tbx) 
+            tchr, tstart, tend = F["GRCh38_contig"], int(F["GRCh38_pos"]) - 1, int(F["GRCh38_pos"])
+            alleles = {(F["Ref"], F["Alt"]),
+                       (reverse_complement(F["Ref"]), reverse_complement(F["Alt"]))}
+            g_ref, g_alt = F.get("GRCh38_ref", "-"), F.get("GRCh38_alt", "-")
+            if (g_ref != "-" and g_alt != "-"
+                    and same_direction(len(F["Alt"]) - len(F["Ref"]), len(g_alt) - len(g_ref))):
+                alleles.add((g_ref, g_alt))
+            record = tbx_annotation_population(tchr, tstart, tend, alleles, annotation_tbx)
 
-            print('\t'.join(F.values()), record, sep="\t", file = hout)
+            print('\t'.join(F.values()), *record, sep="\t", file = hout)
     
 def arg_parser():
     # 1. Gene 
@@ -449,7 +487,7 @@ def arg_parser():
     # 5. centromere
     # 6. segmental duplication
     # 7. point_mutation other
-    # 8. gnomAD
+    # 8. gnomAD / ToMMo
     
     parser = argparse.ArgumentParser(prog = "point_mutation_annotation",
         description = "Add annotations to the result of point_mutation")
@@ -564,15 +602,17 @@ def arg_parser():
     
     other.set_defaults(func=annotation_point_mutation_other)
     
-    # gnomAD annotation
-    gnomad = subparsers.add_parser('gnomad', help="add annotation of gnomAD")
-    gnomad.add_argument("--input", "-i", type = str,
-                        help = "Path to the point_mutation result file")
-    gnomad.add_argument("--output", "-o", type = str,
-                        help = "Path to the output file")
-    gnomad.add_argument("--gnomad", "-k", type = str,
-                        help = "Path to the gnomAD tabixed VCF file")
-    gnomad.set_defaults(func=annotation_gnomad)
+    # Population allele frequency (gnomAD, ToMMo)
+    for name, label in (("gnomad", "gnomAD"), ("tommo", "ToMMo")):
+        pop = subparsers.add_parser(name, help=f"add {label} match and its AF/AC")
+        pop.add_argument("--input", "-i", type = str,
+                            help = "Path to the point_mutation result file")
+        pop.add_argument("--output", "-o", type = str,
+                            help = "Path to the output file")
+        pop.add_argument("--vcf", "-k", type = str, required = True,
+                            help = f"Path to the {label} tabixed VCF file, split "
+                                   "to one ALT per record (bcftools norm -m -any)")
+        pop.set_defaults(func=annotation_population, label=label)
     
     return parser
     
