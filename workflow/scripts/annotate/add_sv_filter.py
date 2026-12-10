@@ -7,6 +7,8 @@ filter below, False otherwise (defaults in brackets).
 
 A non-numeric kmer_ratio fails. The input is nanomonsv's PASS calls
 (annotate_sv.sh keeps only those), so its own filter is not repeated here.
+Rows are written sorted by Chr_1 (as text) then Pos_1 (as a number), the order
+of the SNV / INDEL tables (apply_cluster_triage.py).
 
 usage: add_sv_filter.py -i reclassified.tmp -o reclassified.txt [--min-kmer-ratio 0.6]
 """
@@ -36,7 +38,7 @@ def main():
     with open(a.input) as hin, open(a.output, "w") as hout:
         reader = csv.DictReader(hin, delimiter="\t")
         print("\t".join(reader.fieldnames + ["filter_pass"]), file=hout)
-        for r in reader:
+        for r in sorted(reader, key=lambda r: (r["Chr_1"], int(r["Pos_1"]))):
             passed = (number(r["kmer_ratio"]) >= a.min_kmer_ratio
                       and (a.keep_misassembly
                            or (r["bp1_misassembly"] != "True" and r["bp2_misassembly"] != "True")))
