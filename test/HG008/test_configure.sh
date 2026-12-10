@@ -102,7 +102,7 @@ python3 ../../setup_workflow.py \
     --cancer-gene-census-tsv resources/annotation/cancer_gene_census.tsv \
     --cmrg-gene-list         resources/annotation/cmrg_genes.list \
     --gnomad-bed             resources/annotation/gnomad.v4.1.sv.sites.bed.gz \
-    --gnomad-vcf             resources/annotation/gnomad.genomes.v4.1.sites.chr20.vcf.bgz \
+    --population-vcf         resources/annotation/gnomad.genomes.v4.1.sites.chr20.vcf.bgz \
     --copynumber-plot-sex-chrom false \
     --pileup-no-baq true \
     --singularity-bind "${SING_BIND}" \

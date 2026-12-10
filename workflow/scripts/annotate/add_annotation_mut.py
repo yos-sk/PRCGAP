@@ -401,46 +401,157 @@ def annotation_point_mutation_other(args) -> None:
 
             print('\t'.join(F.values()), record, sep="\t", file = hout)
 
-def annotation_gnomad(args) -> None:
+def annotation_population(args) -> None:
+    """Look each variant up in one population allele-frequency VCF (e.g.
+    gnomAD, or gnomAD + ToMMo merged to their max AF) at its GRCh38 position
+    and append four columns:
+
+      population_ID      the matching record's ID
+      population_allele  its REF>ALT on GRCh38
+      population_AF      its INFO AF
+      population_AC      its INFO AC (`-` when the VCF has none)
+
+    Every column is `-` when no record matches or the site is not lifted. The
+    VCF is expected to be split to one ALT per record (`bcftools norm -m
+    -any`), so AF/AC are that allele's. Records are matched regardless of their
+    FILTER.
+
+    Alleles looked up: GRCh38_ref / GRCh38_alt, the GRCh38 sequence and the
+    tumour allele on it (SNV: add_snv_context.py, run before this step;
+    INDEL: add_lift_coords.py, from transanno). A reversion (GRCh38_ref ==
+    GRCh38_alt) never matches; where GRCh38 carries neither the normal's nor
+    the tumour's allele, the tumour allele is looked up against GRCh38.
+    SNVs lifted without a strand (no GRCh38_ref / GRCh38_alt) fall back to
+    the assembly Ref/Alt as written and reverse-complemented (the contig may
+    align in either orientation).
+    """
     def reverse_complement(seq: str) -> str:
         complement = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C', 'N': 'N'}
         return ''.join(complement.get(base, base) for base in reversed(seq))
-    
-    def tbx_annotation_gnomad(tchr: str, tstart: int, tend: int, tref: str, talt: str, annotation_tbx) -> str:
-        tabix_error_flag = False
+
+    def info_value(info: str, key: str) -> str:
+        for item in info.split(';'):
+            k, _, v = item.partition('=')
+            if k == key:
+                return v
+        return "-"
+
+    def tbx_annotation_population(tchr: str, tstart: int, tend: int, alleles: set, annotation_tbx):
         try:
             records = annotation_tbx.fetch(tchr, tstart, tend)
         except Exception as inst:
             print(f'{type(inst)}: {inst.args}', file = sys.stderr)
-            tabix_error_flag = True
+            return None
+        for record_line in records:
+            record = record_line.split('\t')
+            if tstart == int(record[1]) - 1 and (record[3], record[4]) in alleles:
+                return [record[2], f"{record[3]}>{record[4]}",
+                        info_value(record[7], "AF"), info_value(record[7], "AC")]
+        return None
 
-        if tabix_error_flag == False:
-            for record_line in records:
-                record = record_line.split('\t')
-                if tstart == int(record[1]) - 1 and tref == record[3] and talt == record[4]:
-                    return ",".join(record[0:5])
-                if tstart == int(record[1]) - 1 and tref == reverse_complement(record[3]) and talt == reverse_complement(record[4]):
-                    return ",".join(record[0:5])
+    tbx = pysam.TabixFile(args.vcf)
 
-        return "-"
-    
-    annotation_tbx = pysam.TabixFile(args.gnomad) if args.gnomad is not None else None
+    columns = ["population_ID", "population_allele", "population_AF", "population_AC"]
     with open(args.input, 'r') as hin, open(args.output, 'w') as hout:
         dreader = csv.DictReader(hin, delimiter = '\t')
         header = dreader.fieldnames
 
-        print('\t'.join(header), "gnomAD", sep="\t", file = hout)
+        print('\t'.join(header), *columns, sep="\t", file = hout)
 
         for F in dreader:
-            if "-" in F["GRCh38_pos"]:
-                record = "-"
-                print('\t'.join(F.values()), record, sep="\t", file = hout)
-                continue
-            tchr, tstart, tend, tref, talt = F["GRCh38_contig"], int(F["GRCh38_pos"]) - 1, int(F["GRCh38_pos"]), F["Ref"], F["Alt"]
-            record = tbx_annotation_gnomad(tchr, tstart, tend, tref, talt, annotation_tbx) 
+            record = None
+            if "-" not in F["GRCh38_pos"]:
+                tchr, tstart, tend = F["GRCh38_contig"], int(F["GRCh38_pos"]) - 1, int(F["GRCh38_pos"])
+                g_ref, g_alt = F.get("GRCh38_ref", "-"), F.get("GRCh38_alt", "-")
+                if g_ref != "-" and g_alt != "-":
+                    alleles = {(g_ref, g_alt)}
+                else:
+                    alleles = {(F["Ref"], F["Alt"]),
+                               (reverse_complement(F["Ref"]), reverse_complement(F["Alt"]))}
+                record = tbx_annotation_population(tchr, tstart, tend, alleles, tbx)
+            values = record if record is not None else ["-"] * len(columns)
+            print('\t'.join(F.values()), *values, sep="\t", file = hout)
 
-            print('\t'.join(F.values()), record, sep="\t", file = hout)
-    
+
+def annotation_reversion(args) -> None:
+    """Append `reversion`: True when the call goes back to the reference base on
+    GRCh38 or on T2T-CHM13, False otherwise.
+
+    Calls are made against the normal's own assembly, so Ref is the normal's
+    allele on that haplotype and Alt is what the tumour shows. A reversion is a
+    call whose Alt is the reference genome's sequence: the normal carries a
+    germline variant there (relative to the reference) and the tumour shows the
+    reference allele on that haplotype.
+
+      <ref>_status == Match and <ref>_ref == <ref>_alt, where <ref>_ref is the
+      reference sequence and <ref>_alt the tumour allele on it (SNV:
+      add_snv_context.py; INDEL: add_lift_coords.py, from transanno)
+
+    <ref> is GRCh38 and chm13. A call not lifted to a reference (status other
+    than Match, or no lift at all) is not judged on it, so calls lifted to
+    neither are False.
+    """
+    def reverted(F, ref: str) -> bool:
+        r_ref, r_alt = F.get(f"{ref}_ref", "-"), F.get(f"{ref}_alt", "-")
+        return F.get(f"{ref}_status", "-") == "Match" and r_ref != "-" and r_ref == r_alt
+
+    n_rev = 0
+    with open(args.input, 'r') as hin, open(args.output, 'w') as hout:
+        dreader = csv.DictReader(hin, delimiter = '\t')
+        print('\t'.join(dreader.fieldnames), "reversion", sep="\t", file = hout)
+        for F in dreader:
+            rev = reverted(F, "GRCh38") or reverted(F, "chm13")
+            n_rev += rev
+            print('\t'.join(F.values()), str(rev), sep="\t", file = hout)
+    print(f"[reversion] {n_rev} calls back to the GRCh38 / CHM13 base", file = sys.stderr)
+
+
+def annotation_filter(args) -> None:
+    """Append `filter_pass`: True when the call passes every filter below,
+    False otherwise. Thresholds are the arguments (defaults in brackets).
+
+      misassembly != True                      (--keep-misassembly to skip)
+      Kmer_ratio >= --min-kmer-ratio           [0.8]
+      VAF >= --min-vaf                         [0.05]
+      Depth >= --min-depth                     [10]
+      VAF * Depth > --min-support              [3]   (supporting reads)
+      rmsk_class not in --exclude-rmsk-class   [Simple_repeat]
+      centromere == "-"                        (only with --exclude-centromere)
+      population_AF < --max-population-af      [1e-3]  (germline polymorphism)
+      reversion != True                        (back to the GRCh38 / CHM13 base;
+                                                `reversion` subcommand, run before)
+
+    A non-numeric Kmer_ratio / VAF / Depth fails its filter. Calls without a
+    population match, or not lifted to GRCh38, pass the population filter; a
+    non-numeric AF (`.`) is ignored.
+    """
+    def number(value: str) -> float:
+        try:
+            return float(value)
+        except ValueError:
+            return float("nan")
+
+    def is_polymorphism(af_column: str) -> bool:
+        return any(number(value) >= args.max_population_af for value in af_column.split(","))
+
+    exclude_rmsk = set(filter(None, args.exclude_rmsk_class.split(",")))
+    with open(args.input, 'r') as hin, open(args.output, 'w') as hout:
+        dreader = csv.DictReader(hin, delimiter = '\t')
+        print('\t'.join(dreader.fieldnames), "filter_pass", sep="\t", file = hout)
+        for F in dreader:
+            vaf, depth = number(F["VAF"]), number(F["Depth"])
+            passed = ((args.keep_misassembly or F["misassembly"] != "True")
+                      and number(F["Kmer_ratio"]) >= args.min_kmer_ratio
+                      and vaf >= args.min_vaf
+                      and depth >= args.min_depth
+                      and vaf * depth > args.min_support
+                      and F["rmsk_class"] not in exclude_rmsk
+                      and (not args.exclude_centromere or F["centromere"] == "-")
+                      and not is_polymorphism(F.get("population_AF", "-"))
+                      and F.get("reversion", "False") != "True")
+            print('\t'.join(F.values()), str(passed), sep="\t", file = hout)
+
+
 def arg_parser():
     # 1. Gene 
     # 2. RepeatMasker
@@ -449,7 +560,8 @@ def arg_parser():
     # 5. centromere
     # 6. segmental duplication
     # 7. point_mutation other
-    # 8. gnomAD
+    # 8. population allele frequency (gnomAD, ToMMo, ...)
+    # 9. filter_pass
     
     parser = argparse.ArgumentParser(prog = "point_mutation_annotation",
         description = "Add annotations to the result of point_mutation")
@@ -564,16 +676,44 @@ def arg_parser():
     
     other.set_defaults(func=annotation_point_mutation_other)
     
-    # gnomAD annotation
-    gnomad = subparsers.add_parser('gnomad', help="add annotation of gnomAD")
-    gnomad.add_argument("--input", "-i", type = str,
+    # Population allele frequency (one VCF)
+    pop = subparsers.add_parser("population", help="add population VCF matches and their AF/AC")
+    pop.add_argument("--input", "-i", type = str,
                         help = "Path to the point_mutation result file")
-    gnomad.add_argument("--output", "-o", type = str,
+    pop.add_argument("--output", "-o", type = str,
                         help = "Path to the output file")
-    gnomad.add_argument("--gnomad", "-k", type = str,
-                        help = "Path to the gnomAD tabixed VCF file")
-    gnomad.set_defaults(func=annotation_gnomad)
-    
+    pop.add_argument("--vcf", "-k", type = str, required = True,
+                        help = "tabixed population VCF split to one ALT per record "
+                               "(bcftools norm -m -any)")
+    pop.set_defaults(func=annotation_population)
+
+    # Reversion to the GRCh38 / CHM13 base
+    rev = subparsers.add_parser("reversion", help="add reversion (call back to the GRCh38 / CHM13 base)")
+    rev.add_argument("--input", "-i", type = str, required = True)
+    rev.add_argument("--output", "-o", type = str, required = True)
+    rev.set_defaults(func=annotation_reversion)
+
+    # Combined call filter -> filter_pass
+    flt = subparsers.add_parser("filter", help="add filter_pass (True when every call filter passes)")
+    flt.add_argument("--input", "-i", type = str, help = "Path to the point_mutation result file")
+    flt.add_argument("--output", "-o", type = str, help = "Path to the output file")
+    flt.add_argument("--min-kmer-ratio", type = float, default = 0.8)
+    flt.add_argument("--min-vaf", type = float, default = 0.05)
+    flt.add_argument("--min-depth", type = float, default = 10)
+    flt.add_argument("--min-support", type = float, default = 3,
+                     help = "VAF * Depth must exceed this (default: 3)")
+    flt.add_argument("--exclude-rmsk-class", type = str, default = "Simple_repeat",
+                     help = "comma-separated rmsk_class values to fail (default: Simple_repeat)")
+    flt.add_argument("--max-population-af", type = float, default = 1e-3,
+                     help = "fail when any population_AF >= this (default: 1e-3)")
+    flt.add_argument("--keep-misassembly", action = "store_true",
+                     help = "do not fail misassembly == True")
+    flt.add_argument("--exclude-centromere", action = "store_true",
+                     help = "also fail calls in the centromere / satellite annotation "
+                            "(off by default: the SNV cluster triage judges those calls "
+                            "per cluster instead)")
+    flt.set_defaults(func=annotation_filter)
+
     return parser
     
 def main():

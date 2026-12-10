@@ -492,60 +492,83 @@ def annotation_nanomonsv_other(args) -> None:
 
             print('\t'.join(F.values()), record, sep="\t", file = hout)
 
-def annotation_gnomad(args) -> None:    
-    def tbx_annotation_gnomad(tchr1: str, tpos1: int, tchr2: str, tpos2: int, annotation_tbx, margin=50) -> str:
-        tabix_error_flag = False
-        try:
-            records = annotation_tbx.fetch(tchr1, min(0, tpos1 - margin), tpos1 + margin)
-        except Exception as inst:
-            print(f'{type(inst)}: {inst.args}', file = sys.stderr)
-            tabix_error_flag = True
+def annotation_gnomad(args) -> None:
+    """Look each SV up in the gnomAD SV sites BED (gnomAD v4.1
+    `gnomad.v4.1.sv.sites.bed.gz`, with its `#chrom start end name svtype ...`
+    header) and append three columns:
 
-        if tabix_error_flag == False:
-            for record_line in records:
-                record = record_line.split('\t')
-                if record[13] == "NA": continue
-                if tchr1 == tchr2:
-                    if tpos1 >= int(record[2]) - margin and tpos1 <= int(record[2]) + margin and \
-                        tpos2 >= int(record[13]) - margin and tpos2 <= int(record[13]) + margin:
-                        return record[3]
-                else:
-                    if tpos1 >= int(record[1]) - margin and tpos1 <= int(record[2]) + margin and \
-                        tchr2 == record[9] and tpos2 >= int(record[13]) - margin and tpos2 <= int(record[13]) + margin:
-                        return record[3]
-        return "-"
-    
-    annotation_tbx = pysam.TabixFile(args.gnomad) if args.gnomad is not None else None
+      gnomAD_SV_ID    name of the matching gnomAD SV
+      gnomAD_SV_type  its svtype (DEL, DUP, INS, INV, BND, CPX, CTX, CNV)
+      gnomAD_SV_AF    its AF
+
+    A gnomAD SV has two breakpoints: (chrom, start + 1) and (CHR2, END2) when
+    END2 is given (BND, CTX), (chrom, END) otherwise. It matches when each
+    breakpoint of the call on GRCh38 (bp1/bp2_GRCh38_lf_cood) lies within
+    --margin bp of one of them, in either order. When several match, the one
+    with the largest AF is reported. Every column is `-` when none matches or
+    a breakpoint is not lifted to GRCh38.
+    """
+    margin = args.margin
+    tbx = pysam.TabixFile(args.gnomad)
+    header = [h.lstrip("#") for h in tbx.header[-1].split("\t")]
+    col = {name: k for k, name in enumerate(header)}
+    for need in ("chrom", "start", "end", "name", "svtype", "CHR2", "END", "END2", "AF"):
+        if need not in col:
+            sys.exit(f"{args.gnomad}: no `{need}` column in the header")
+
+    def breakpoints(rec):
+        a = (rec[col["chrom"]], int(rec[col["start"]]) + 1)
+        end2 = rec[col["END2"]]
+        if end2 not in ("NA", "", "."):
+            b = (rec[col["CHR2"]], int(end2))
+        else:
+            b = (rec[col["chrom"]], int(rec[col["END"]]))
+        return a, b
+
+    def near(p, q):
+        return p[0] == q[0] and abs(p[1] - q[1]) <= margin
+
+    def lookup(bp1, bp2):
+        best = None
+        seen = set()
+        for c, pos in (bp1, bp2):
+            try:
+                records = tbx.fetch(c, max(0, pos - margin - 1), pos + margin)
+            except ValueError:
+                continue
+            for line in records:
+                rec = line.split("\t")
+                if rec[col["name"]] in seen:
+                    continue
+                seen.add(rec[col["name"]])
+                a, b = breakpoints(rec)
+                if (near(bp1, a) and near(bp2, b)) or (near(bp1, b) and near(bp2, a)):
+                    try:
+                        af = float(rec[col["AF"]])
+                    except ValueError:
+                        af = -1.0
+                    if best is None or af > best[0]:
+                        best = (af, [rec[col["name"]], rec[col["svtype"]], rec[col["AF"]]])
+        return best[1] if best else ["-", "-", "-"]
+
+    def parse(coord):
+        c, p = coord.split(",")[0].rsplit(":", 1)
+        return c, int(p)
+
+    n_hit = 0
     with open(args.input, 'r') as hin, open(args.output, 'w') as hout:
         dreader = csv.DictReader(hin, delimiter = '\t')
-        header = dreader.fieldnames
-
-        print('\t'.join(header), "gnomAD", sep="\t", file = hout)
-
+        print('\t'.join(dreader.fieldnames), "gnomAD_SV_ID", "gnomAD_SV_type", "gnomAD_SV_AF",
+              sep="\t", file = hout)
         for F in dreader:
-            if F["bp1_GRCh38_lf"] == "False" or F["bp2_GRCh38_lf"] == "False":
-                record = "-"
-                print('\t'.join(F.values()), record, sep="\t", file = hout)
-                continue
-            p1 = F["bp1_GRCh38_lf_cood"].split(",")[0]
-            p2 = F["bp2_GRCh38_lf_cood"].split(",")[0]
-            tc1, tp1,  = p1.split(":")[0], int(p1.split(":")[1])
-            tc2, tp2 = p2.split(":")[0], int(p2.split(":")[1])
-            if tc1 not in ["chrX", "chrY"] and tc2 not in ["chrX", "chrY"] and int(tc1[3:]) > int(tc2[3:]):
-                tchr1, tpos1 = tc2, tp2
-                tchr2, tpos2 = tc1, tp1
-            elif tc1 in ["chrX", "chrY"] or tc2 in ["chrX", "chrY"] and tc1 > tc2:
-                tchr1, tpos1 = tc2, tp2
-                tchr2, tpos2 = tc1, tp1
-            else:
-                tchr1, tpos1 = tc1, tp1
-                tchr2, tpos2 = tc2, tp2
-                
-            record = tbx_annotation_gnomad(tchr1, tpos1, tchr2, tpos2, annotation_tbx) 
+            values = ["-", "-", "-"]
+            if F["bp1_GRCh38_lf"] == "True" and F["bp2_GRCh38_lf"] == "True":
+                values = lookup(parse(F["bp1_GRCh38_lf_cood"]), parse(F["bp2_GRCh38_lf_cood"]))
+            n_hit += values[0] != "-"
+            print('\t'.join(F.values()), *values, sep="\t", file = hout)
+    print(f"[gnomad] {n_hit} SVs match a gnomAD SV", file = sys.stderr)
 
-            print('\t'.join(F.values()), record, sep="\t", file = hout)
-    
-    
+
 def arg_parser():
     # 1. GRch38/CHM13-based nanomonsv results annotation 
     # 2. Gene 
@@ -725,6 +748,8 @@ def arg_parser():
                         help = "Path to the output file")
     gnomad.add_argument("--gnomad", "-g", type = str,
                         help = "Path to the gnomAD SVs tabixed bed file")
+    gnomad.add_argument("--margin", type = int, default = 50,
+                        help = "largest distance between breakpoints that match (bp; default: 50)")
     gnomad.set_defaults(func=annotation_gnomad)
 
     return parser

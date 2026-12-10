@@ -6,6 +6,7 @@
 #   prep_sv  ──►  coordconv_sv_grch38 ─┐
 #            └──► coordconv_sv_chm13  ─┤
 #                                       ├──► annotate_sv_main  ──► reclassify_sv
+#                                       │                          (+ filter_pass)
 #            └──► (PASS-filtered TSV) ──┘
 #
 # Every rule runs inside the single `annotation` singularity image
@@ -303,7 +304,17 @@ rule annotate_sv_main:
 
 # ====================================================================
 # RECLASSIFY SV TYPE (per tumor, per seqtype; requires copynumber ref.table)
+# then filter_pass (config min_kmer_ratio[seqtype], sv_filter: misassembly)
 # ====================================================================
+
+def _sv_filter_args(wildcards):
+    """config sv_filter / min_kmer_ratio -> options of add_sv_filter.py."""
+    f = config.get("sv_filter") or {}
+    args = [f"--min-kmer-ratio {min_kmer_ratio(wildcards.seqtype)}"]
+    if f.get("exclude_misassembly") is False:
+        args.append("--keep-misassembly")
+    return " ".join(args)
+
 
 rule reclassify_sv:
     input:
@@ -322,6 +333,8 @@ rule reclassify_sv:
     params:
         normal=lambda wc: get_paired_normal(wc.tumor),
         copynumber_dir="copynumber/{tumor}/output",
+        filter_args=_sv_filter_args,
+        tmp=lambda wc, output: output[0] + ".tmp",
     wildcard_constraints:
         seqtype="hifi|ont",
     threads:
@@ -338,6 +351,8 @@ rule reclassify_sv:
         """
         python3 {ANNOT_DIR}/reclassify_sv_type.py \
             -i {input.annotated} \
-            -o {output} \
+            -o {params.tmp} \
             -r {params.copynumber_dir}/{params.normal}.hap1.ref.table {params.copynumber_dir}/{params.normal}.hap2.ref.table &> {log}
+        python3 {ANNOT_DIR}/add_sv_filter.py -i {params.tmp} -o {output} {params.filter_args} &>> {log}
+        rm -f {params.tmp}
         """

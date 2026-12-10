@@ -63,6 +63,12 @@ properties:
           path to singularity image providing minimap2, transanno, chaintools,
           rustybam, paf2chain, bedtools and samtools. Only needed when
           run_chain_files is true.
+      cluster_triage:
+        type: string
+        description: |
+          path to singularity image providing hifiasm, mm2-ivh, samtools and
+          python3 + pysam. Only needed when run_cluster_triage is true and
+          censat_bed is set.
 
   resources:
     type: object
@@ -506,10 +512,76 @@ properties:
       with their version, so the release must match grch38_gtf.
   gnomad_bed:
     type: string
-    description: gnomAD SV BED.gz (optional SV annotation; requires chain_to_grch38)
-  gnomad_vcf:
+    description: |
+      gnomAD SV sites BED.gz (gnomAD v4.1 gnomad.v4.1.sv.sites.bed.gz, with its
+      header). Optional SV annotation adding gnomAD_SV_ID, gnomAD_SV_type and
+      gnomAD_SV_AF (both breakpoints within 50 bp on GRCh38); requires
+      chain_to_grch38.
+  population_vcf:
     type: string
-    description: gnomAD SNV/INDEL VCF.gz tabix-indexed (optional SNV/INDEL annotation; requires chain_to_grch38)
+    description: |
+      Population allele-frequency SNV/INDEL VCF.gz (e.g. gnomAD, or gnomAD and
+      ToMMo merged to their max AF), tabix-indexed and split to one ALT per
+      record (bcftools norm -m -any). Optional SNV/INDEL annotation adding
+      population_ID, population_allele, population_AF and population_AC
+      (`-` without a match); requires a GRCh38 chain.
+  min_kmer_ratio:
+    type: object
+    description: |
+      Smallest Kmer_ratio (SV: kmer_ratio) of a call that passes filter_pass,
+      for SNV / INDEL and SV alike, by the reads the call was made from.
+    properties:
+      hifi: {type: number, default: 0.8}
+      ont: {type: number, default: 0.6}
+    additionalProperties: false
+  mutation_filter:
+    type: object
+    description: |
+      Thresholds of the SNV/INDEL column filter_pass (True when the call
+      passes all): misassembly != True, Kmer_ratio >= min_kmer_ratio[seqtype],
+      VAF >= min_vaf, Depth >= min_depth, VAF * Depth > min_support, rmsk_class
+      not in exclude_rmsk_class, outside the centromere / satellite annotation
+      (only when exclude_centromere), every population_AF < max_population_af,
+      not a reversion to the GRCh38 / CHM13 base (always), outside the
+      population_mask, and (SNV, run_cluster_triage) not in a
+      cluster the triage filters. Omitted keys take the defaults below.
+    properties:
+      min_vaf: {type: number, default: 0.05}
+      min_depth: {type: number, default: 10}
+      min_support: {type: number, default: 3}
+      exclude_rmsk_class: {type: array, items: {type: string}, default: [Simple_repeat]}
+      exclude_misassembly: {type: boolean, default: true}
+      exclude_centromere: {type: boolean, default: false}
+      max_population_af: {type: number, default: 0.001}
+    additionalProperties: false
+  sv_filter:
+    type: object
+    description: |
+      Thresholds of the SV column filter_pass (last column of
+      annotate_sv/<tumor>/<seqtype>/<tumor>.PRCGAP.nanomonsv_results.reclassified.txt;
+      True when the call passes all): kmer_ratio >= min_kmer_ratio[seqtype],
+      and neither breakpoint in a misassembly (exclude_misassembly). The calls
+      are nanomonsv's PASS calls. Omitted keys take the defaults below.
+    properties:
+      exclude_misassembly: {type: boolean, default: true}
+    additionalProperties: false
+  population_mask:
+    type: object
+    description: |
+      Region mask from the SNV table: every window of min_snv consecutive SNVs
+      with max population_AF >= min_af spanning <= max_span bp on a contig
+      (overlapping windows merged). Every SNV and INDEL of the same tumor /
+      caller / seqtype inside gets filter_pass False, whatever its own AF
+      (germline differences called as somatic where the normal lost a
+      haplotype, e.g. a V(D)J rearrangement). Adds population_mask (True /
+      False) and writes the intervals to
+      annotate_snv/<tumor>/<tool>/<seqtype>/<tumor>.<tool>.population_mask.bed.
+      min_snv 0 disables it. Omitted keys take the defaults below.
+    properties:
+      min_af: {type: number, default: 0.01}
+      min_snv: {type: integer, default: 10}
+      max_span: {type: integer, default: 1000000}
+    additionalProperties: false
   grch38_fasta:
     type: string
     description: |
@@ -534,6 +606,29 @@ properties:
       nanomonsv insert_classify uses as its transduction source list
       (supersedes line1_bed). Needs no extra reference: the L1.3 query and the
       Dfam subunit models are built into resource/line1 by resource/scripts/build_line1_resources.sh. Default true.
+  run_cluster_triage:
+    type: boolean
+    description: |
+      SNV cluster triage on HiFi: filter_pass calls inside censat_bed are
+      clustered, each cluster is locally assembled (hifiasm) and its paths
+      placed on the contig (mm2-ivh), and calls in clusters judged 1_SV_NEAR or
+      2_NO_SV_NO_SNV, or left 0_UNCOVERED, get filter_pass False. Adds
+      cluster_id / cluster_triage.
+      Needs censat_bed; skipped (columns `-`) without it. Default true.
+  cluster_triage:
+    type: object
+    description: thresholds of the SNV cluster triage (defaults shown)
+    properties:
+      max_gap: {type: integer, default: 1000}
+      min_snv: {type: integer, default: 3}
+      min_density: {type: number, default: 1.0}
+      pad: {type: integer, default: 50000}
+      min_indel: {type: integer, default: 100}
+      top: {type: integer, default: 2}
+      max_dist: {type: integer, default: 2000}
+      min_size: {type: integer, default: 100}
+      min_mapq: {type: integer, default: 60}
+    additionalProperties: false
   run_simple_repeat:
     type: boolean
     description: |

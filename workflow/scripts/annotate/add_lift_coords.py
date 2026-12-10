@@ -29,7 +29,14 @@ Two modes:
                 are `haplotype=...;contig=...;pos=...;ref=...;alt=...`
                 (set by bed2vcf.py before lifting) — we use that
                 composite key to join GRCh38 ↔ CHM13 lifts back onto
-                the original BED rows.
+                the original BED rows. <ref>_ref / <ref>_alt are written
+                as the reference sequence / the tumour allele (see
+                reference_and_tumour_allele).
+
+  --mode indel-alleles
+                Rewrites <ref>_ref / <ref>_alt of an existing INDEL table
+                that still holds transanno's own alleles (tables made
+                before this convention) the same way. Apply it once only.
 
 Output header is fixed for each mode and aligns with what the reference
 emits at this point in the pipeline; downstream `add_annotation_mut.py`
@@ -40,6 +47,7 @@ are what matter.
 import argparse
 import gzip
 import sys
+from collections import Counter
 
 
 # ----------------------------- common helpers -----------------------------
@@ -144,6 +152,45 @@ def run_snv(args):
 
 # ----------------------------- INDEL mode ---------------------------------
 #
+# transanno liftvcf -m writes one of three allele pairs, depending on which
+# allele the new reference carries (calls are made against the normal's own
+# assembly, so Ref is the normal's allele and Alt the tumour's):
+#   the normal's allele   REF = normal,    ALT = tumour
+#   the tumour's allele   REF = tumour,    ALT = normal   (swapped: a reversion)
+#   neither               REF = reference, ALT = "tumour,normal"
+# They are rewritten as REF = the reference sequence, ALT = the tumour allele,
+# as for SNVs (add_snv_context.py): <ref>_ref == <ref>_alt marks a reversion,
+# and the normal's allele is the table's Ref.
+
+def reference_and_tumour_allele(call_ref, call_alt, lift_ref, lift_alt):
+    """(reference sequence, tumour allele) from transanno's REF / ALT of a call."""
+    if lift_ref == "-" or lift_alt == "-":
+        return lift_ref, lift_alt
+    if "," in lift_alt:                                   # neither
+        return lift_ref, lift_alt.split(",")[0]
+    d_call = len(call_alt) - len(call_ref)
+    if d_call != 0 and len(lift_alt) - len(lift_ref) == -d_call:   # swapped
+        return lift_ref, lift_ref
+    return lift_ref, lift_alt
+
+
+def run_indel_alleles(args):
+    import csv
+    n = Counter()
+    with open(args.input_bed) as hin, open(args.output, "w") as hout:
+        reader = csv.DictReader(hin, delimiter="\t")
+        hout.write("\t".join(reader.fieldnames) + "\n")
+        for r in reader:
+            for ref in ("GRCh38", "chm13"):
+                new = reference_and_tumour_allele(r["Ref"], r["Alt"], r[f"{ref}_ref"], r[f"{ref}_alt"])
+                if new != (r[f"{ref}_ref"], r[f"{ref}_alt"]):
+                    n[ref] += 1
+                r[f"{ref}_ref"], r[f"{ref}_alt"] = new
+            hout.write("\t".join(r[c] for c in reader.fieldnames) + "\n")
+    print(f"[add_lift_coords indel-alleles] rewritten: GRCh38 {n['GRCh38']}, chm13 {n['chm13']}",
+          file=sys.stderr)
+
+#
 # transanno liftvcf preserves the INFO=`haplotype=...;contig=...;pos=...;
 # ref=...;alt=...` set by bed2vcf.py and prepends additional info on
 # allele transformations when applicable. The key for joining is the
@@ -210,6 +257,7 @@ def run_indel(args):
             )
             if key in grch38:
                 g_contig, g_pos, g_ref, g_alt = grch38[key]
+                g_ref, g_alt = reference_and_tumour_allele(row["Ref"], row["Alt"], g_ref, g_alt)
                 g_status = "Match"
             else:
                 g_contig = g_pos = g_ref = g_alt = "-"
@@ -217,6 +265,7 @@ def run_indel(args):
 
             if key in chm13:
                 c_contig, c_pos, c_ref, c_alt = chm13[key]
+                c_ref, c_alt = reference_and_tumour_allele(row["Ref"], row["Alt"], c_ref, c_alt)
                 c_status = "Match"
             else:
                 c_contig = c_pos = c_ref = c_alt = "-"
@@ -242,9 +291,10 @@ def main():
             "of compare_current_reference.py (comparison part skipped)."
         ),
     )
-    parser.add_argument("--mode", required=True, choices=["snv", "indel"])
+    parser.add_argument("--mode", required=True, choices=["snv", "indel", "indel-alleles"])
     parser.add_argument("--input_bed", "-i", required=True,
-                        help="14-column haplotyped.bed filtered for SNV or INDEL")
+                        help="14-column haplotyped.bed filtered for SNV or INDEL "
+                             "(indel-alleles: an INDEL annotation table)")
     parser.add_argument("--output", "-o", required=True,
                         help="Output TSV with header")
     parser.add_argument("--grch38", "-g", default="",
@@ -255,8 +305,10 @@ def main():
     args = parser.parse_args()
     if args.mode == "snv":
         run_snv(args)
-    else:
+    elif args.mode == "indel":
         run_indel(args)
+    else:
+        run_indel_alleles(args)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,8 @@ singularity_images:
   dna_nn: ""                # only needed when run_dna_brnn: true
   liftoff: ""
   chain_files: ""           # only needed when run_chain_files: true
+  cluster_triage: ""        # hifiasm + mm2-ivh + samtools + pysam; only needed
+                            #  when run_cluster_triage: true and censat_bed is set
 
 # ---- per-rule resources (threads / mem_mb) ----
 # Numeric defaults shown below. Override per-rule as needed.
@@ -52,6 +54,9 @@ resources:
   make_chain_files:
     threads: 8
     mem_mb: 48000
+  cluster_triage_assemble:
+    threads: 8
+    mem_mb: 32000
   chain_files_merge:
     threads: 1
     mem_mb: 8000
@@ -291,5 +296,45 @@ cmrg_gene_tsv: ""
 mane_summary: ""                # MANE.GRCh38.vX.Y.summary.txt.gz; restricts the
                                 #  SNV/INDEL gene annotation to MANE transcripts
 gnomad_bed: ""
-gnomad_vcf: ""
+population_vcf: ""              # one VCF.gz, one ALT per record (bcftools norm -m -any);
+                                #  adds population_{ID,allele,AF,AC}
+min_kmer_ratio:                 # filter_pass of SNV / INDEL and SV: Kmer_ratio
+  hifi: 0.8                     #  (SV: kmer_ratio) >= this, by the reads the call
+  ont: 0.6                      #  was made from
+mutation_filter:                # filter_pass = True when the call passes all of these
+                                #  (and Kmer_ratio >= min_kmer_ratio[seqtype])
+  min_vaf: 0.05                 #  VAF >= this
+  min_depth: 10                 #  Depth >= this
+  min_support: 3                #  VAF * Depth > this
+  exclude_rmsk_class: [Simple_repeat]
+  exclude_misassembly: true     #  misassembly != True
+  exclude_centromere: false     #  centromere == "-" (off: the SNV cluster
+                                #   triage judges satellite calls per cluster)
+  max_population_af: 0.001      #  every population_AF < this
+                                #  (always) reversion != True: not back to the
+                                #   GRCh38 / CHM13 base
+sv_filter:                      # SV filter_pass = True when the call passes all of these
+                                #  (and kmer_ratio >= min_kmer_ratio[seqtype])
+  exclude_misassembly: true     #  bp1_misassembly != True and bp2_misassembly != True
+population_mask:                # filter_pass False for every SNV / INDEL in a run of
+                                #  common-polymorphism SNVs (germline differences
+                                #  called as somatic where the normal lost a haplotype);
+                                #  adds population_mask. Built from the SNV table
+  min_af: 0.01                  #  SNVs with max population_AF >= this count
+  min_snv: 10                   #  this many consecutive such SNVs (0 = no mask)
+  max_span: 1000000             #  within this many bp
+run_cluster_triage: true        # SNV (HiFi) clusters in censat_bed, judged on a local
+                                #  assembly; filter_pass False for 1_SV_NEAR /
+                                #  2_NO_SV_NO_SNV / 0_UNCOVERED. Needs censat_bed
+                                #  (skipped without)
+cluster_triage:                 # defaults shown
+  max_gap: 1000                 #  link calls no more than this apart into a cluster
+  min_snv: 3                    #  calls per cluster
+  min_density: 1.0              #  calls per kb
+  pad: 50000                    #  reads taken from this far either side of a cluster
+  min_indel: 100                #  CIGAR indel reported as an event
+  top: 2                        #  candidate paths kept per cluster (best per allele)
+  max_dist: 2000                #  an event this close to the cluster -> 1_SV_NEAR
+  min_size: 100                 #  smallest event that counts
+  min_mapq: 60                  #  placements below this are ignored
 grch38_fasta: ""

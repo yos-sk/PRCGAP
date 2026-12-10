@@ -37,6 +37,9 @@ declare -a IMAGES=(
     "dna_nn                      docker://yosakam2/dna-nn:v0.1"
     "liftoff                     docker://yosakam2/liftoff:1.6.3"
     "chain_files                 docker://yosakam2/chaintools:2a3b47e"
+    # SNV cluster triage (run_cluster_triage). Placeholder until pushed: build from
+    # Dockerfile/cluster_triage/Dockerfile.
+    "cluster_triage              docker://yosakam2/cluster_triage:v0.1.0"
 )
 
 FORCE=0
