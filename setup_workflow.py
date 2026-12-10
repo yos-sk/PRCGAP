@@ -215,6 +215,7 @@ _RESOURCE_DEFAULTS = [
     ("liftoff_merge", 1, 16000),
     ("prepare_mask_regions", 1, 10240),
     ("make_chain_files", 8, 48000),
+    ("cluster_triage_assemble", 8, 32000),
     ("chain_files_merge", 1, 8000),
     # LINE-1 and tandem repeats: both are blastn/ULTRA over one haplotype, far
     # lighter than the RepeatMasker route they replace.
@@ -386,6 +387,7 @@ def create_config(args):
             "dna_nn": _abs(_image_path(args.dna_nn_image, args.images_dir, "dna_nn")),
             "liftoff": _abs(_image_path(args.liftoff_image, args.images_dir, "liftoff")),
             "chain_files": _abs(_image_path(args.chain_files_image, args.images_dir, "chain_files")),
+            "cluster_triage": _abs(_image_path(args.cluster_triage_image, args.images_dir, "cluster_triage")),
         },
         "resources": {
             name: {
@@ -435,14 +437,14 @@ def create_config(args):
         "cmrg_gene_tsv": _abs(args.cmrg_gene_list) or "",
         "mane_summary": _abs(args.mane_summary) or "",
         "gnomad_bed": _abs(args.gnomad_bed) or "",
-        "gnomad_vcf": _abs(args.gnomad_vcf) or "",
-        "tommo_vcf": _abs(args.tommo_vcf) or "",
+        "population_vcf": _abs(args.population_vcf) or "",
         "grch38_fasta": _abs(args.grch38_fasta) or "",
         # ---- in-workflow annotation (opt-in per step) ----
         "run_dna_brnn": args.run_dna_brnn,
         "run_chain_files": args.run_chain_files,
         "run_line1": args.run_line1,
         "run_simple_repeat": args.run_simple_repeat,
+        "run_cluster_triage": args.run_cluster_triage,
         "grch38_gtf": _abs(args.grch38_gtf) or "",
         "grch38_centromeres": _abs(args.grch38_centromeres) or "",
         "grch38_exclusions": _abs(args.grch38_exclusions) or "",
@@ -765,6 +767,10 @@ Examples:
     parser.add_argument("--liftoff-image", default=None,
                         help="liftoff + minimap2 + gffread image (default: "
                              "<images-dir>/liftoff.sif)")
+    parser.add_argument("--cluster-triage-image", default=None,
+                        help="hifiasm + mm2-ivh + samtools + pysam image (default: "
+                             "<images-dir>/cluster_triage.sif); only used with "
+                             "--run-cluster-triage and --censat-bed")
     parser.add_argument("--chain-files-image", default=None,
                         help="minimap2 + transanno + chaintools + rustybam + "
                              "paf2chain image (default: <images-dir>/chain_files.sif); "
@@ -928,16 +934,14 @@ Examples:
                                 "protein-coding transcript over the site is reported. "
                                 "Must be the release matching --grch38-gtf.")
     ann_group.add_argument("--gnomad-bed", default="",
-                           help="gnomAD SV BED.gz (requires --chain-to-grch38)")
-    ann_group.add_argument("--gnomad-vcf", default="",
-                           help="gnomAD SNV/INDEL VCF.gz tabix-indexed, one ALT per record "
-                                "(bcftools norm -m -any). Adds the gnomAD match and its "
-                                "AF/AC (requires --chain-to-grch38 or --run-chain-files)")
-    ann_group.add_argument("--tommo-vcf", default="",
-                           help="ToMMo SNV/INDEL allele-frequency VCF.gz tabix-indexed, one "
-                                "ALT per record (bcftools norm -m -any). Adds the ToMMo "
-                                "match and its AF/AC (requires --chain-to-grch38 or "
-                                "--run-chain-files)")
+                           help="gnomAD SV sites BED.gz (gnomAD v4.1, with its header); adds "
+                                "gnomAD_SV_{ID,type,AF} (requires --chain-to-grch38)")
+    ann_group.add_argument("--population-vcf", default="",
+                           help="Population allele-frequency SNV/INDEL VCF.gz (e.g. gnomAD, "
+                                "or gnomAD + ToMMo merged to their max AF), tabix-indexed, "
+                                "one ALT per record (bcftools norm -m -any). Adds "
+                                "population_{ID,allele,AF,AC} (requires --chain-to-grch38 "
+                                "or --run-chain-files)")
     ann_group.add_argument("--grch38-fasta", default="",
                            help="GRCh38 reference FASTA. transanno --query for INDEL "
                                 "liftover, and the source for the liftoff gene "
@@ -955,6 +959,13 @@ Examples:
     # assembly and the CHM13/GRCh38 references produces those itself; pass
     # --no-run-<step> to import them from assembly_workflow instead. liftoff is
     # off by default and has to be asked for.
+    gen_group.add_argument("--run-cluster-triage", action=argparse.BooleanOptionalAction,
+                           default=True,
+                           help="SNV cluster triage on HiFi: satellite SNV clusters "
+                                "(--censat-bed) judged on a local assembly; calls in "
+                                "clusters judged 1_SV_NEAR / 2_NO_SV_NO_SNV / 0_UNCOVERED get "
+                                "filter_pass False. Skipped without --censat-bed; "
+                                "default on, --no-run-cluster-triage to disable")
     gen_group.add_argument("--run-dna-brnn", action=argparse.BooleanOptionalAction,
                            default=True,
                            help="build the per-haplotype dna-brnn satellite BEDs "

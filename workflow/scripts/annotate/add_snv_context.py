@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Add the flanking-base context of each SNV, on the assembly and on GRCh38 /
-T2T-CHM13.
+"""Add the flanking-base context of each SNV on the assembly, and its strand and
+alleles on GRCh38 / T2T-CHM13.
 
 Appended columns (in this order):
 
@@ -11,13 +11,19 @@ Appended columns (in this order):
                      block that maps it (`reverse`: the contig is
                      reverse-complemented there). Spelled out rather than
                      `+`/`-` so that it cannot be read as the `-` placeholder.
-  <ref>_ref          Ref / Alt expressed on the <ref> forward strand: the
-  <ref>_alt          assembly alleles, reverse-complemented when <ref>_strand
-                     is `reverse`.
-  <ref>_context      5' base, base at the lifted position, 3' base, read from the
-                     <ref> FASTA on its forward strand. The middle base is the
-                     reference genome's own base, so it differs from <ref>_ref
-                     wherever the assembly carries a different allele there.
+  <ref>_ref          the <ref> genome's own base(s) at the lifted site, read
+                     from the <ref> FASTA on its forward strand (as a VCF REF).
+                     It equals Ref (reverse-complemented when <ref>_strand is
+                     `reverse`) unless the normal carries a germline variant
+                     there; `-` when the FASTA lacks the lifted contig.
+  <ref>_alt          Alt on the <ref> forward strand (reverse-complemented when
+                     <ref>_strand is `reverse`). <ref>_ref == <ref>_alt marks a
+                     reversion: the tumour shows the reference base where the
+                     normal carries a germline variant.
+
+The trinucleotide for mutational signatures is `context` (the normal's own
+sequence); on the <ref> forward strand it is `context`, reverse-complemented
+when <ref>_strand is `reverse`.
 
 <ref> is GRCh38 and chm13. Every column is `-` where it cannot be evaluated:
 the reference was not configured, coordconv did not report a `Match` for the
@@ -123,8 +129,8 @@ class Assembly:
 
 
 def lift_columns(row, ref, chain, fasta):
-    """[strand, ref, alt, context] for one reference."""
-    missing = ["-", "-", "-", "-"]
+    """[strand, ref, alt] for one reference."""
+    missing = ["-", "-", "-"]
     if chain is None or row.get(f"{ref}_status") != "Match":
         return missing
     ref_contig, ref_pos = row[f"{ref}_contig"], row[f"{ref}_pos"]
@@ -136,20 +142,20 @@ def lift_columns(row, ref, chain, fasta):
     if strand is None:
         return missing
     strand_label = "forward" if strand == "+" else "reverse"
-    allele_ref, allele_alt = row["Ref"], row["Alt"]
-    n = len(allele_ref)
+    allele_alt = row["Alt"]
+    n = len(allele_alt)
     if strand == "+":
         allele_start1 = ref_pos1 - (n - 1)
     else:
-        allele_ref, allele_alt = revcomp(allele_ref), revcomp(allele_alt)
+        allele_alt = revcomp(allele_alt)
         allele_start1 = ref_pos1
     # The chain may lift onto a contig the FASTA lacks (e.g. a subset
-    # reference); strand and alleles stand without it.
+    # reference); strand and Alt stand without it.
     if ref_contig in fasta.references:
-        context = fetch(fasta, ref_contig, allele_start1 - 2, allele_start1 - 1 + n + 1)
+        genome_ref = fetch(fasta, ref_contig, allele_start1 - 1, allele_start1 - 1 + n)
     else:
-        context = "-"
-    return [strand_label, allele_ref, allele_alt, context]
+        genome_ref = "-"
+    return [strand_label, genome_ref, allele_alt]
 
 
 def main():
@@ -178,7 +184,7 @@ def main():
 
     new_cols = ["context"]
     for ref, _, _ in refs:
-        new_cols += [f"{ref}_strand", f"{ref}_ref", f"{ref}_alt", f"{ref}_context"]
+        new_cols += [f"{ref}_strand", f"{ref}_ref", f"{ref}_alt"]
 
     n_rows = 0
     ref_mismatch = 0

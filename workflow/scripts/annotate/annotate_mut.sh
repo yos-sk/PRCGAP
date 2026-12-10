@@ -36,14 +36,17 @@
 #   $17 SEGDUP_BED
 #   $18 MISASSEMBLY_HAP1_BED
 #   $19 MISASSEMBLY_HAP2_BED
-#   $20 GNOMAD_VCF
+#   $20 POPULATION_VCF  population allele-frequency VCF (bgzip + tabix, one
+#                       ALT per record)
 #   $21 GRCH38_LIFT   coordconv output (SNV) or transanno VCF (INDEL)
 #   $22 CHM13_LIFT    coordconv output (SNV) or transanno VCF (INDEL)
-#   $23 TOMMO_VCF     ToMMo allele-frequency VCF (bgzip + tabix, one ALT per record)
-#   $24 GRCH38_FASTA  SNV context on GRCh38 (needs $26 too)
-#   $25 CHM13_FASTA   SNV context on CHM13 (needs $27 too)
-#   $26 GRCH38_CHAIN  assembly -> GRCh38 chain (strand of the lifted SNV)
-#   $27 CHM13_CHAIN   assembly -> CHM13 chain
+#   $23 GRCH38_FASTA  SNV GRCh38_ref (the GRCh38 base; needs $25 too)
+#   $24 CHM13_FASTA   SNV chm13_ref (the CHM13 base; needs $26 too)
+#   $25 GRCH38_CHAIN  assembly -> GRCh38 chain (strand of the lifted SNV)
+#   $26 CHM13_CHAIN   assembly -> CHM13 chain
+#   $27 FILTER_ARGS   options of `add_annotation_mut.py filter` that set the
+#                     filter_pass thresholds (e.g. "--min-vaf 0.05"); empty for
+#                     its defaults
 
 set -xv
 set -o errexit
@@ -70,14 +73,14 @@ CENSAT_BED=${16:-}
 SEGDUP_BED=${17:-}
 MISASSEMBLY_HAP1_BED=${18:-}
 MISASSEMBLY_HAP2_BED=${19:-}
-GNOMAD_VCF=${20:-}
+POPULATION_VCF=${20:-}
 GRCH38_LIFT=${21:-}
 CHM13_LIFT=${22:-}
-TOMMO_VCF=${23:-}
-GRCH38_FASTA=${24:-}
-CHM13_FASTA=${25:-}
-GRCH38_CHAIN=${26:-}
-CHM13_CHAIN=${27:-}
+GRCH38_FASTA=${23:-}
+CHM13_FASTA=${24:-}
+GRCH38_CHAIN=${25:-}
+CHM13_CHAIN=${26:-}
+FILTER_ARGS=${27:-}
 
 mkdir -p "${OUTPUT_DIR}" "${WORK_DIR}"
 
@@ -211,26 +214,12 @@ if [ -n "${CHM13_LIFT}" ]; then
     CUR="${NEXT}"
 fi
 
-# 9. Population allele frequency: gnomAD, then ToMMo. Each appends
-#    <label>, <label>_AF, <label>_AC. Skipped (placeholder columns) when the VCF
-#    is not configured or no GRCh38 chain was configured (the lookup uses
-#    GRCh38_pos, which does not exist without liftover).
-for POP in gnomad:gnomAD:"${GNOMAD_VCF}" tommo:ToMMo:"${TOMMO_VCF}"; do
-    SUB=${POP%%:*}; REST=${POP#*:}; LABEL=${REST%%:*}; VCF=${REST#*:}
-    NEXT="${WORK_DIR}/${PREFIX}.${SUB}.txt"
-    if [ -n "${VCF}" ] && [ -n "${GRCH38_LIFT}" ]; then
-        ${ADD} "${SUB}" -i "${CUR}" -o "${NEXT}" -k "${VCF}"
-    else
-        append_empty_cols "${CUR}" "${NEXT}" "${LABEL}" "${LABEL}_AF" "${LABEL}_AC"
-    fi
-    CUR="${NEXT}"
-done
-
-# 10. SNV context (SNV only): flanking bases on the assembly, and the strand,
-#     alleles and flanking bases on GRCh38 / CHM13. The assembly FASTAs are
-#     indexed into the workspace, since the input directory may not be
-#     writable. A reference is evaluated only when both its FASTA and its chain
-#     are configured; its columns are `-` otherwise.
+# 9. SNV context (SNV only): flanking bases on the assembly, and the strand,
+#    the reference base (<ref>_ref) and Alt on GRCh38 / CHM13. The assembly FASTAs are
+#    indexed into the workspace, since the input directory may not be
+#    writable. A reference is evaluated only when both its FASTA and its chain
+#    are configured; its columns are `-` otherwise. Run before the population
+#    step, which matches SNVs by their GRCh38 alleles once the strand is known.
 if [ "${MODE}" = "snv" ]; then
     NEXT="${WORK_DIR}/${PREFIX}.context.txt"
     samtools faidx --fai-idx "${WORK_DIR}/hap1.fa.fai" "${HAP1_FA}"
@@ -243,6 +232,37 @@ if [ "${MODE}" = "snv" ]; then
     CUR="${NEXT}"
 fi
 
-cp "${CUR}" "${OUTPUT_DIR}/${PREFIX}.annotated.txt"
+# 10. Population allele frequency, from one VCF. Appends population_ID,
+#     population_allele, population_AF and population_AC (`-` without a match).
+#     Placeholder columns when no VCF is configured or no GRCh38 chain was
+#     configured (the lookup uses GRCh38_pos, which does not exist without
+#     liftover).
+NEXT="${WORK_DIR}/${PREFIX}.population.txt"
+if [ -n "${POPULATION_VCF}" ] && [ -n "${GRCH38_LIFT}" ]; then
+    ${ADD} population -i "${CUR}" -o "${NEXT}" --vcf "${POPULATION_VCF}"
+else
+    append_empty_cols "${CUR}" "${NEXT}" population_ID population_allele population_AF population_AC
+fi
+CUR="${NEXT}"
+
+# 11. reversion: True when the call goes back to the GRCh38 / CHM13 base (the
+#     normal carries a germline variant there and the tumour shows the
+#     reference allele). Calls not lifted to a reference are not judged on it.
+NEXT="${WORK_DIR}/${PREFIX}.reversion.txt"
+${ADD} reversion -i "${CUR}" -o "${NEXT}"
+CUR="${NEXT}"
+
+# 12. filter_pass: True when the call passes every call filter (misassembly,
+#     Kmer_ratio, VAF, Depth, VAF * Depth, rmsk class, centromere, population
+#     AF, reversion; the centromere only with --exclude-centromere); thresholds from
+#     FILTER_ARGS (see add_annotation_mut.py filter -h). The SNV cluster triage
+#     sets it to False afterwards for calls in clusters it filters.
+NEXT="${WORK_DIR}/${PREFIX}.filter.txt"
+# shellcheck disable=SC2086  # FILTER_ARGS is a list of options
+${ADD} filter -i "${CUR}" -o "${NEXT}" ${FILTER_ARGS}
+CUR="${NEXT}"
+
+# The SNV cluster triage (annotate_mut.smk) finishes this into ${PREFIX}.annotated.txt.
+cp "${CUR}" "${OUTPUT_DIR}/${PREFIX}.annotated_main.txt"
 
 echo "[annotate_mut] done: ${SAMPLE}/${TOOL}/${MODE}"

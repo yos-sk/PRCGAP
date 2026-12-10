@@ -20,8 +20,12 @@
 #                                                       │      misa → cen → segdup →
 #                                                       │      other →
 #                                                       │      check_unassigned →
-#                                                       │      gnomad → tommo →
-#                                                       │      snv context)
+#                                                       │      snv context →
+#                                                       │      population →
+#                                                       │      reversion →
+#                                                       │      filter_pass)
+#   annotate_mut_final: population_mask (SNV-density mask built from the SNV
+#                       table, rule population_mask) → SNV cluster triage
 #
 # coordconv liftover is applied to SNV only — INDEL needs proper
 # VCF-aware liftover that transforms ref/alt alleles, which transanno
@@ -403,8 +407,33 @@ rule liftvcf_indel_chm13:
 
 # ====================================================================
 # MAIN: add_lift_coords → gene → rmsk → size → misa → cen → segdup →
-# other → check_unassigned → gnomad → tommo → snv context (SNV only)
+# other → check_unassigned → snv context (SNV only) → population → reversion →
+# filter
+#   -> {tumor}.{tool}.{mode}.annotated_main.txt
+# then FINAL (annotate_mut_final, below): population mask, SNV cluster triage
+#   -> annotated.txt
 # ====================================================================
+
+def min_kmer_ratio(seqtype):
+    """config min_kmer_ratio for the reads a call was made from (hifi 0.8, ont 0.6)."""
+    return {"hifi": 0.8, "ont": 0.6, **(config.get("min_kmer_ratio") or {})}[seqtype]
+
+
+def _mutation_filter_args(wildcards):
+    """config mutation_filter / min_kmer_ratio -> options of add_annotation_mut.py filter."""
+    f = config.get("mutation_filter") or {}
+    opts = {"min_vaf": "--min-vaf", "min_depth": "--min-depth",
+            "min_support": "--min-support", "max_population_af": "--max-population-af"}
+    args = [f"--min-kmer-ratio {min_kmer_ratio(wildcards.seqtype)}"]
+    args += [f"{flag} {f[key]}" for key, flag in opts.items() if key in f]
+    if "exclude_rmsk_class" in f:
+        args.append(f"--exclude-rmsk-class {','.join(f['exclude_rmsk_class']) or ','}")
+    if f.get("exclude_misassembly") is False:
+        args.append("--keep-misassembly")
+    if f.get("exclude_centromere") is True:
+        args.append("--exclude-centromere")
+    return " ".join(args)
+
 
 rule annotate_mut_main:
     input:
@@ -419,7 +448,7 @@ rule annotate_mut_main:
         chains=lambda wc: (as_input(chain_file(wc.tumor, "GRCh38"), chain_file(wc.tumor, "chm13"))
                            if wc.mode == "snv" else []),
     output:
-        "annotate_{mode}/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.{mode}.annotated.txt"
+        "annotate_{mode}/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.{mode}.annotated_main.txt"
     message:
         "--- Annotating {wildcards.mode} ({wildcards.tool}) for {wildcards.tumor} ({wildcards.seqtype})"
     params:
@@ -438,10 +467,11 @@ rule annotate_mut_main:
         segdup=_opt_path("segdup_bed"),
         misa1=_opt_path("misassembly_hap1_bed"),
         misa2=_opt_path("misassembly_hap2_bed"),
-        gnomad=_opt_path("gnomad_vcf"),
+        population=_opt_path("population_vcf"),
+        # filter_pass thresholds (config mutation_filter) as `filter` options
+        filter_args=_mutation_filter_args,
         grch38_lift=lambda wc: _lift_param(wc, "GRCh38"),
         chm13_lift=lambda wc: _lift_param(wc, "chm13"),
-        tommo=_opt_path("tommo_vcf"),
         grch38_fasta=_opt_path("grch38_fasta"),
         chm13_fasta=_opt_path("chm13_fasta"),
         grch38_chain=lambda wc: chain_file(wc.tumor, "GRCh38"),
@@ -482,12 +512,238 @@ rule annotate_mut_main:
             "{params.segdup}" \
             "{params.misa1}" \
             "{params.misa2}" \
-            "{params.gnomad}" \
+            "{params.population}" \
             "{params.grch38_lift}" \
             "{params.chm13_lift}" \
-            "{params.tommo}" \
             "{params.grch38_fasta}" \
             "{params.chm13_fasta}" \
             "{params.grch38_chain}" \
-            "{params.chm13_chain}" &> {log}
+            "{params.chm13_chain}" \
+            "{params.filter_args}" &> {log}
+        """
+
+
+# ====================================================================
+# SNV CLUSTER TRIAGE (SNV, HiFi; per tumor, per tool)
+# ====================================================================
+#
+# A cluster of somatic SNVs inside a centromere / satellite array is usually
+# not one: reads forced through an SV breakpoint pile up mismatches over the
+# stretch they should not cover. Each cluster is decided on a local assembly of
+# the tumor HiFi reads over it:
+#
+#   cluster_triage_find      filter_pass calls in the censat annotation ->
+#                            clusters (find_snv_clusters.py)
+#   cluster_triage_assemble  hifiasm on the reads of each locus, every path
+#                            placed on the contig with mm2-ivh
+#                            (local_assembly_paths.py; cluster_triage image)
+#   cluster_triage_judge     one verdict per cluster (judge_cluster_sv.py):
+#                            1_SV_NEAR / 2_NO_SV_NO_SNV / 0_UNCOVERED -> filter,
+#                            3_NO_SV_SNV -> real-mutation candidate
+#   annotate_mut_final       cluster_id / cluster_triage columns; filter_pass
+#                            False in clusters judged 1_ / 2_ / 0_
+#
+# Runs when run_cluster_triage (default true) and censat_bed are set, for SNV
+# on HiFi. Otherwise annotate_mut_final adds the two columns as `-` and leaves
+# filter_pass as it is, so the table layout is the same either way.
+
+TRIAGE_DIR = os.path.join(SCRIPTS_DIR, "cluster_triage")
+TRIAGE_WS = "annotate_snv/{tumor}/{tool}/hifi/cluster_triage"
+
+
+def run_cluster_triage(wildcards):
+    return (wildcards.mode == "snv" and wildcards.seqtype == "hifi"
+            and bool(config.get("run_cluster_triage", True))
+            and bool(config.get("censat_bed", "") or ""))
+
+
+def _triage_param(key, default):
+    return (config.get("cluster_triage") or {}).get(key, default)
+
+
+rule cluster_triage_find:
+    input:
+        "annotate_snv/{tumor}/{tool}/hifi/{tumor}.{tool}.snv.annotated_main.txt"
+    output:
+        clusters=TRIAGE_WS + "/{tumor}.clusters.tsv",
+        snv=TRIAGE_WS + "/{tumor}.cluster_snv.tsv",
+    params:
+        prefix=TRIAGE_WS + "/{tumor}",
+        max_gap=_triage_param("max_gap", 1000),
+        min_snv=_triage_param("min_snv", 3),
+        min_density=_triage_param("min_density", 1.0),
+    wildcard_constraints:
+        tool="clairs|deepsomatic",
+    resources:
+        mem_mb=get_mem_mb("cluster_triage_find", 8000)
+    log:
+        "logs/cluster_triage/{tumor}_{tool}_find.log"
+    singularity:
+        config.get("singularity_images", {}).get("annotation", "")
+    shell:
+        """
+        python3 {TRIAGE_DIR}/find_snv_clusters.py {input} {params.prefix} \
+            --max-gap {params.max_gap} --min-snv {params.min_snv} \
+            --min-density {params.min_density} &> {log}
+        """
+
+
+rule cluster_triage_assemble:
+    input:
+        clusters=TRIAGE_WS + "/{tumor}.clusters.tsv",
+        bam=lambda wc: "bam_refiner/{}/hifi/{}_bam_refined.sorted.bam".format(wc.tumor, wc.tumor),
+        bai=lambda wc: "bam_refiner/{}/hifi/{}_bam_refined.sorted.bam.bai".format(wc.tumor, wc.tumor),
+        hap1=lambda wc: samples.loc[wc.tumor, "assembly_hap1"],
+        hap2=lambda wc: samples.loc[wc.tumor, "assembly_hap2"],
+    output:
+        paths=TRIAGE_WS + "/{tumor}.paths.tsv",
+        events=TRIAGE_WS + "/{tumor}.events.tsv",
+    params:
+        # per-cluster local assemblies and placements (the judge reads the PAFs)
+        outdir=TRIAGE_WS + "/{tumor}",
+        # extracted contigs + hifiasm scratch; tens of GB, removed afterwards
+        workdir=TRIAGE_WS + "/{tumor}_work",
+        pad=_triage_param("pad", 50000),
+        min_indel=_triage_param("min_indel", 100),
+        top=_triage_param("top", 2),
+    wildcard_constraints:
+        tool="clairs|deepsomatic",
+    threads:
+        get_threads("cluster_triage_assemble", 8)
+    resources:
+        mem_mb=get_mem_mb("cluster_triage_assemble", 32000)
+    log:
+        "logs/cluster_triage/{tumor}_{tool}_assemble.log"
+    benchmark:
+        "benchmarks/cluster_triage/{tumor}_{tool}_assemble.tsv"
+    singularity:
+        config.get("singularity_images", {}).get("cluster_triage", "")
+    shell:
+        """
+        mkdir -p {params.workdir}
+        samtools faidx --fai-idx {params.workdir}/hap1.fa.fai {input.hap1}
+        samtools faidx --fai-idx {params.workdir}/hap2.fa.fai {input.hap2}
+        python3 {TRIAGE_DIR}/local_assembly_paths.py {input.clusters} \
+            --tumour-bam {input.bam} \
+            --reference {input.hap1} --reference-fai {params.workdir}/hap1.fa.fai \
+            --reference2 {input.hap2} --reference2-fai {params.workdir}/hap2.fa.fai \
+            --outdir {params.outdir} --workdir {params.workdir} \
+            --events-out {output.events} \
+            --pad {params.pad} --min-indel {params.min_indel} \
+            --top {params.top} --top-per-allele --threads {threads} \
+            > {output.paths} 2> {log}
+        rm -rf {params.workdir}
+        find {params.outdir} -name reads.fa -delete
+        """
+
+
+rule cluster_triage_judge:
+    input:
+        clusters=TRIAGE_WS + "/{tumor}.clusters.tsv",
+        snv=TRIAGE_WS + "/{tumor}.cluster_snv.tsv",
+        paths=TRIAGE_WS + "/{tumor}.paths.tsv",
+    output:
+        TRIAGE_WS + "/{tumor}.triage.tsv"
+    params:
+        dir=TRIAGE_WS,
+        max_dist=_triage_param("max_dist", 2000),
+        min_size=_triage_param("min_size", 100),
+        min_mapq=_triage_param("min_mapq", 60),
+    wildcard_constraints:
+        tool="clairs|deepsomatic",
+    resources:
+        mem_mb=get_mem_mb("cluster_triage_judge", 8000)
+    log:
+        "logs/cluster_triage/{tumor}_{tool}_judge.log"
+    singularity:
+        config.get("singularity_images", {}).get("annotation", "")
+    shell:
+        """
+        python3 {TRIAGE_DIR}/judge_cluster_sv.py \
+            --paths-dir {params.dir} --clusters {params.dir} --out {params.dir} \
+            --samples {wildcards.tumor} --max-dist {params.max_dist} \
+            --min-size {params.min_size} --min-mapq {params.min_mapq} &> {log}
+        """
+
+
+def _triage_inputs(wildcards):
+    if not run_cluster_triage(wildcards):
+        return {}
+    ws = TRIAGE_WS.format(tumor=wildcards.tumor, tool=wildcards.tool)
+    return {"snv": f"{ws}/{wildcards.tumor}.cluster_snv.tsv",
+            "triage": f"{ws}/{wildcards.tumor}.triage.tsv"}
+
+
+# ====================================================================
+# POPULATION MASK (per tumor, per tool, per seqtype; SNV + INDEL)
+# ====================================================================
+#
+# Where the normal has lost a haplotype (e.g. a V(D)J rearrangement in a T-cell
+# clone), germline differences are called as somatic in a run, which shows up
+# as SNVs matching common population variants packed together. Windows of
+# population_mask.min_snv consecutive SNVs with max population_AF >= min_af
+# within max_span bp are masked (population_mask.py build, from the SNV
+# table); annotate_mut_final then sets filter_pass False for every SNV and
+# INDEL inside (population_mask column, just before the cluster columns).
+
+def _population_mask_param(key, default):
+    return (config.get("population_mask") or {}).get(key, default)
+
+
+rule population_mask:
+    input:
+        "annotate_snv/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.snv.annotated_main.txt"
+    output:
+        "annotate_snv/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.population_mask.bed"
+    params:
+        min_af=_population_mask_param("min_af", 0.01),
+        min_snv=_population_mask_param("min_snv", 10),
+        max_span=_population_mask_param("max_span", 1000000),
+    wildcard_constraints:
+        tool="clairs|deepsomatic",
+        seqtype="hifi|ont",
+    resources:
+        mem_mb=get_mem_mb("population_mask", 4000)
+    log:
+        "logs/annotate_mut/{tumor}_{tool}_{seqtype}_population_mask.log"
+    singularity:
+        config.get("singularity_images", {}).get("annotation", "")
+    shell:
+        """
+        python3 {ANNOT_DIR}/population_mask.py build -i {input} -o {output} \
+            --min-af {params.min_af} --min-snv {params.min_snv} \
+            --max-span {params.max_span} &> {log}
+        """
+
+
+rule annotate_mut_final:
+    input:
+        unpack(_triage_inputs),
+        main="annotate_{mode}/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.{mode}.annotated_main.txt",
+        mask="annotate_snv/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.population_mask.bed",
+    output:
+        "annotate_{mode}/{tumor}/{tool}/{seqtype}/{tumor}.{tool}.{mode}.annotated.txt"
+    params:
+        masked=lambda wc, output: output[0] + ".masked.tmp",
+        triage=lambda wc, input: ("--cluster-snv {} --triage {}".format(input.snv, input.triage)
+                                  if run_cluster_triage(wc) else ""),
+    wildcard_constraints:
+        mode="snv|indel",
+        tool="clairs|deepsomatic",
+        seqtype="hifi|ont",
+    # Without an explicit request Snakemake asks for ~1 GB (from the input
+    # size), and the job was killed at 1.8 GB vmem (MDS-D17-001, 2026-11-15).
+    resources:
+        mem_mb=get_mem_mb("annotate_mut_final", 8000)
+    log:
+        "logs/annotate_mut/{tumor}_{tool}_{seqtype}_{mode}_final.log"
+    singularity:
+        config.get("singularity_images", {}).get("annotation", "")
+    shell:
+        """
+        python3 {ANNOT_DIR}/population_mask.py apply -i {input.main} -b {input.mask} \
+            -o {params.masked} &> {log}
+        python3 {TRIAGE_DIR}/apply_cluster_triage.py -i {params.masked} -o {output} \
+            {params.triage} &>> {log}
+        rm -f {params.masked}
         """

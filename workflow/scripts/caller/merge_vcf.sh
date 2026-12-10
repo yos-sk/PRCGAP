@@ -47,7 +47,11 @@ vcf_header() {
 # ##fileformat must stay on line 1; collect the remaining non-contig meta lines
 # from every chunk (first-seen order) so a FILTER/INFO only emitted by one chunk
 # is not lost.
-vcf_header "${INPUTS[0]}" | awk '/^##fileformat/{print; exit}' > "${WORK}/header"
+# The awk reads to the end instead of exiting after the first match: an early
+# exit would SIGPIPE the awk inside vcf_header, and that kills the pipeline
+# under errexit + pipefail (intermittently, depending on how much of the header
+# was already written into the pipe).
+vcf_header "${INPUTS[0]}" | awk '/^##fileformat/ && !n++' > "${WORK}/header"
 
 for f in "${INPUTS[@]}"; do
     vcf_header "${f}" | awk '/^##/ && !/^##fileformat/ && !/^##contig=/'

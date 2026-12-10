@@ -21,6 +21,12 @@
 #
 # The heavier annotation PRCGAP still expects from assembly_workflow (sedef
 # segdups, cenSat, RepeatMasker, misassembly) is not covered here.
+#
+# Optional, not run here: the gnomAD v4.1 population VCF for --population-vcf
+# can be built with download_gnomad.sh after this script (it needs the GRCh38
+# FASTA). Its downloads total 563 GB and take about a day serially. Without
+# --population-vcf the population columns are `-` and the population filter
+# is skipped.
 
 set -o errexit
 set -o nounset
@@ -106,4 +112,12 @@ Pass them to setup_workflow.py, e.g.:
     --run-dna-brnn --run-chain-files --run-line1 --run-simple-repeat
 
 The LINE-1 models are in resource/line1/ and need no flag.
+
+Optional: to annotate SNV/INDEL with population allele frequencies, build a
+gnomAD v4.1 VCF (563 GB of downloads, about a day serially; see the script's
+header for running it per chromosome):
+
+  bash resource/scripts/download_gnomad.sh ${OUTDIR}
+
+and add --population-vcf ${OUTDIR}/gnomad.genomes.v4.1.sites.light_norm.vcf.gz
 EOF

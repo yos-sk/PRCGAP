@@ -137,14 +137,18 @@ if [ -n "${MISASSEMBLY_HAP1_BED}" ] && [ -n "${MISASSEMBLY_HAP2_BED}" ]; then
     CUR="${NEXT}"
 fi
 
-# Stable pre-gnomAD result name (consumed by reclassify_sv)
-PRE_GNOMAD="${OUTPUT_DIR}/${PREFIX}.nanomonsv_results.annotated.txt"
-cp "${CUR}" "${PRE_GNOMAD}"
-
-# 11. gnomAD (optional, requires GRCh38 coordconv output)
+# 11. gnomAD SV (optional, requires the GRCh38 coordconv output):
+#     gnomAD_SV_ID, gnomAD_SV_type, gnomAD_SV_AF; `-` columns when skipped so
+#     that the output schema does not depend on the configuration
+NEXT="${WORK_DIR}/${PREFIX}.gnomad.txt"
 if [ -n "${GNOMAD_BED}" ] && [ -n "${GRCH38_BED}" ]; then
-    GNOMAD_OUT="${OUTPUT_DIR}/${PREFIX}.nanomonsv_results.annotated_gnomad.txt"
-    ${ADD} gnomad -i "${PRE_GNOMAD}" -o "${GNOMAD_OUT}" -g "${GNOMAD_BED}"
+    ${ADD} gnomad -i "${CUR}" -o "${NEXT}" -g "${GNOMAD_BED}"
+else
+    append_empty_cols "${CUR}" "${NEXT}" gnomAD_SV_ID gnomAD_SV_type gnomAD_SV_AF
 fi
+CUR="${NEXT}"
+
+# Result (consumed by reclassify_sv)
+cp "${CUR}" "${OUTPUT_DIR}/${PREFIX}.nanomonsv_results.annotated.txt"
 
 echo "[annotate_sv] done: ${SAMPLE}"
